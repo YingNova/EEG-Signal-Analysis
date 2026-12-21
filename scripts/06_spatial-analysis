@@ -1,1 +1,166 @@
+# -*- coding: utf-8 -*-
+"""
+阶段6：空间分析（电极空间分布、脑地形图、脑区分组与全局场功率）
+================================================================
+输入：cleaned_raw.fif（含10-20蒙太奇坐标）、阶段4频段功率结果
+
+标准空间分析流程：
+  1) 电极坐标提取：从10-20标准蒙太奇获取各通道三维头骨坐标
+  2) 脑地形图（Topographic Mapping）：各频段相对功率在头皮上的二维插值分布，
+     观察功率的空间拓扑（如α节律的顶枕优势）
+  3) 脑区分组统计（10-20分区）：
+     前额区(Fp1,Fp2,Fpz) | 额区(F3,F4,F7,F8,Fz) | 中央区(C3,C4,Cz)
+     颞区(T7,T8,P7,P8)   | 顶区(P3,P4,Pz)      | 枕区(O1,O2,Oz)
+  4) 通道功率排名：按总相对功率与α功率排序，定位功率主导电极
+  5) 全局场功率GFP（Global Field Power）：全通道瞬时标准差，
+     反映全脑同步激活的整体强度时程
+
+输出：
+  - 通道坐标表.csv             各通道三维坐标(m)
+  - 频段功率地形图数据.csv     通道坐标+各频段相对功率（可直接复现地形图）
+  - 脑区频段相对功率.csv       脑区×频段 平均相对功率
+  - 通道功率排名.csv           总功率/α功率排名
+  - GFP时程.csv                时间×GFP值（含坏段标记）
+  - 频段脑地形图.png           5个频段的头皮拓扑图
+  - 脑区频段热图.png           脑区×频段功率热图 + 通道RMS头皮条
+"""
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import mne
+from mne.viz import plot_topomap
+
+mne.set_log_level("ERROR")
+
+# ========================= 路径 =========================
+ROOT = Path("/home/z/my-project/share/agent-model/6addf269ee66b544b526a368")
+DIR2 = ROOT / "download/EEG处理结果_A1/02_伪迹去除"
+DIR4 = ROOT / "download/EEG处理结果_A1/04_频域分析"
+OUT_DIR = ROOT / "download/EEG处理结果_A1/06_空间分析"
+OUT_DIR.mkdir(parents=True, exist_ok=True)
+
+for _p in Path("/usr/share/fonts").rglob("*.ttf"):
+    if any(k in _p.name for k in ("WenQuanYi", "LXGW", "Sarasa", "Noto")):
+        try:
+            matplotlib.font_manager.fontManager.addfont(str(_p))
+        except Exception:
+            pass
+plt.rcParams["font.sans-serif"] = ["WenQuanYi Zen Hei", "LXGW WenKai", "Sarasa Mono SC", "DejaVu Sans"]
+plt.rcParams["axes.unicode_minus"] = False
+
+# ========================= 1. 读取数据与坐标 =========================
+raw = mne.io.read_raw_fif(DIR2 / "cleaned_raw.fif", preload=True)
+chs = raw.copy().pick("eeg").ch_names
+pos = raw.get_montage().get_positions()["ch_pos"]     # 通道名 → (x,y,z) 米
+
+coord_df = pd.DataFrame({
+    "通道": chs,
+    "X(m)": [round(pos[c][0], 4) for c in chs],
+    "Y(m)": [round(pos[c][1], 4) for c in chs],
+    "Z(m)": [round(pos[c][2], 4) for c in chs],
+})
+coord_df.to_csv(OUT_DIR / "通道坐标表.csv", index=False, encoding="utf-8-sig")
+
+# ========================= 2. 频段功率地形图数据 =========================
+band_rel = pd.read_csv(DIR4 / "频段功率_每通道_相对.csv")       # 通道+5频段相对(%)
+band_rel = band_rel.set_index("通道").loc[chs].reset_index()
+topo_df = coord_df.copy()
+for b in band_rel.columns[1:]:
+    topo_df[b] = band_rel[b].values
+topo_df["全频段相对功率(%)"] = topo_df[band_rel.columns[1:]].sum(axis=1).round(2)
+topo_df.round(3).to_csv(OUT_DIR / "频段功率地形图数据.csv", index=False, encoding="utf-8-sig")
+
+# ========================= 3. 脑区分组统计 =========================
+REGIONS = {
+    "前额区": ["Fp1", "Fp2", "Fpz"],
+    "额区":   ["F3", "F4", "F7", "F8", "Fz"],
+    "中央区": ["C3", "C4", "Cz"],
+    "颞区":   ["T7", "T8", "P7", "P8"],
+    "顶区":   ["P3", "P4", "Pz"],
+    "枕区":   ["O1", "O2", "Oz"],
+}
+band_cols = list(band_rel.columns[1:])
+region_rows, region_long = [], []
+for reg, ch_list in REGIONS.items():
+    sub = band_rel.set_index("通道").loc[ch_list]
+    row = {"脑区": reg, "通道数": len(ch_list), "包含通道": "+".join(ch_list)}
+    for b in band_cols:
+        row[b] = round(sub[b].mean(), 2)
+        region_long.append({"脑区": reg, "频段": b.split("_")[0], "相对功率(%)": round(sub[b].mean(), 2)})
+    region_rows.append(row)
+region_df = pd.DataFrame(region_rows)
+region_df.to_csv(OUT_DIR / "脑区频段相对功率.csv", index=False, encoding="utf-8-sig")
+pd.DataFrame(region_long).to_csv(OUT_DIR / "脑区频段相对功率_长表.csv", index=False, encoding="utf-8-sig")
+
+# ========================= 4. 通道功率排名 =========================
+rank_df = band_rel.copy()
+rank_df["全频段相对功率(%)"] = rank_df[band_cols].sum(axis=1).round(2)
+rank_df["总功率排名"] = rank_df["全频段相对功率(%)"].rank(ascending=False, method="min").astype(int)
+alpha_col = [c for c in band_cols if "Alpha" in c][0]
+rank_df["α功率排名"] = rank_df[alpha_col].rank(ascending=False, method="min").astype(int)
+rank_df = rank_df.sort_values("总功率排名")
+rank_df.round(3).to_csv(OUT_DIR / "通道功率排名.csv", index=False, encoding="utf-8-sig")
+
+# ========================= 5. GFP时程 =========================
+sfreq = float(raw.info["sfreq"])
+d = raw.get_data(picks="eeg") * 1e6
+gfp = d.std(axis=0)
+ann = raw.annotations
+bad_mask = np.zeros(raw.n_times, dtype=bool)
+for k in range(len(ann.onset)):
+    if str(ann.description[k]).startswith("BAD_"):
+        i0 = int(round((ann.onset[k] - raw.first_time) * sfreq))
+        i1 = min(raw.n_times, i0 + int(round(ann.duration[k] * sfreq)))
+        bad_mask[max(0, i0):i1] = True
+gfp_df = pd.DataFrame({"时间(s)": raw.times.round(4), "GFP(µV)": gfp.round(4),
+                       "是否坏段": np.where(bad_mask, "是", "否")})
+gfp_df.to_csv(OUT_DIR / "GFP时程.csv", index=False, encoding="utf-8-sig")
+
+# ========================= 6. 结果图 =========================
+info = raw.info
+fig, axes = plt.subplots(1, 5, figsize=(18, 3.6))
+for ax, b in zip(axes, band_cols):
+    plot_topomap(band_rel.set_index("通道").loc[chs, b].values, info, axes=ax,
+                 cmap="RdBu_r", show=False, contours=4)
+    ax.set_title(b.replace("_相对(%)", ""), fontsize=11)
+fig.suptitle("阶段6 各频段相对功率脑地形图（头皮俯视，鼻在上，红=高功率）", fontsize=13)
+fig.tight_layout()
+fig.savefig(OUT_DIR / "频段脑地形图.png", dpi=150)
+plt.close(fig)
+
+fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+ax = axes[0]
+mat = region_df[[c for c in region_df.columns if c.startswith(tuple("δθαβγDTCAB")) or "相对(%)" in c]]
+mat = region_df[band_cols].values
+im = ax.imshow(mat, cmap="YlOrRd", aspect="auto")
+ax.set_xticks(range(len(band_cols)))
+ax.set_xticklabels([b.split("_")[0] for b in band_cols], fontsize=9)
+ax.set_yticks(range(len(region_df)))
+ax.set_yticklabels(region_df["脑区"] + " (" + region_df["通道数"].astype(str) + "导)", fontsize=9)
+for i in range(mat.shape[0]):
+    for j in range(mat.shape[1]):
+        ax.text(j, i, f"{mat[i, j]:.1f}", ha="center", va="center", fontsize=8)
+plt.colorbar(im, ax=ax, shrink=0.85, label="相对功率(%)")
+ax.set_title("脑区 × 频段 平均相对功率热图")
+
+ax = axes[1]
+gfp_ok = gfp_df[~(gfp_df["是否坏段"] == "是")]
+ax.plot(gfp_df["时间(s)"], gfp_df["GFP(µV)"], color="#bbb", lw=0.6, label="全部数据")
+ax.plot(gfp_ok["时间(s)"], gfp_ok["GFP(µV)"], color="#1d3557", lw=0.8, label="有效数据")
+for on, du, de in zip(ann.onset, ann.duration, ann.description):
+    if str(de).startswith("BAD_"):
+        ax.axvspan(on - raw.first_time, on - raw.first_time + du, color="red", alpha=0.12)
+ax.set_title("全局场功率GFP时程（红色=坏段窗口）"); ax.set_xlabel("时间(s)"); ax.set_ylabel("GFP (µV)")
+ax.legend(fontsize=8); ax.grid(alpha=0.3)
+fig.suptitle("阶段6 空间分析结果（被试A1）", fontsize=13)
+fig.tight_layout()
+fig.savefig(OUT_DIR / "脑区频段热图.png", dpi=150)
+plt.close(fig)
+
+print(f"[空间] 脑区数={len(REGIONS)} | 通道={len(chs)} | 坏段窗口={int(bad_mask.sum()/sfreq)}s")
+print(f"[完成] 阶段6空间分析结果已保存至: {OUT_DIR}")
 
