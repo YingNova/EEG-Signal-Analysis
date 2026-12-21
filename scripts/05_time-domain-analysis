@@ -1,1 +1,173 @@
+# -*- coding: utf-8 -*-
+"""
+阶段5：时域分析（跨段平均波形ERP与经典时域特征）
+================================================================
+输入：cleaned_raw.fif（连续数据）、epochs_epo.fif（阶段3保留的Epoch）
+
+标准时域分析流程：
+  1) 跨段平均波形（ERP/跨Trial平均）：对保留Epoch沿时间段取平均，抑制锁相
+     成分以外的随机活动，突出平均响应形态
+  2) ERP峰值检测：逐通道检出平均波形内的正/负峰幅值与潜伏期、峰峰值
+  3) 逐通道时域特征（在剔除坏段后的连续数据上计算）：
+     均值/标准差/RMS/峰峰值/偏度/峰度/过零率/Hjorth三参数
+     （活动性Activity=方差；移动性Mobility=√(var(d)/var(x))；
+      复杂度Complexity=Mobility(d)/Mobility(x)）
+  4) 逐Epoch逐通道幅值：RMS与PTP，评估跨段幅值稳定性
+
+输出：
+  - 跨段平均波形ERP.csv        平均波形（行=时间0–2s，列=通道，µV）
+  - ERP峰值检测.csv            各通道正/负峰幅值、潜伏期、峰峰值
+  - 时域特征_每通道.csv        各通道9项时域特征
+  - 逐Epoch通道幅值.csv        各Epoch×通道RMS/PTP
+  - 时域分析结果图.png         跨段平均波形/RMS排名/Hjorth散点/逐Epoch GFP
+"""
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import scipy.stats as st
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import mne
+
+mne.set_log_level("ERROR")
+
+# ========================= 路径 =========================
+ROOT = Path("/home/z/my-project/share/agent-model/6addf269ee66b544b526a368")
+DIR2 = ROOT / "download/EEG处理结果_A1/02_伪迹去除"
+DIR3 = ROOT / "download/EEG处理结果_A1/03_Epoch提取"
+OUT_DIR = ROOT / "download/EEG处理结果_A1/05_时域分析"
+OUT_DIR.mkdir(parents=True, exist_ok=True)
+
+for _p in Path("/usr/share/fonts").rglob("*.ttf"):
+    if any(k in _p.name for k in ("WenQuanYi", "LXGW", "Sarasa", "Noto")):
+        try:
+            matplotlib.font_manager.fontManager.addfont(str(_p))
+        except Exception:
+            pass  # 跳过损坏/不支持的字体文件
+plt.rcParams["font.sans-serif"] = ["WenQuanYi Zen Hei", "LXGW WenKai", "Sarasa Mono SC", "DejaVu Sans"]
+plt.rcParams["axes.unicode_minus"] = False
+
+# ========================= 1. 读取数据 =========================
+raw = mne.io.read_raw_fif(DIR2 / "cleaned_raw.fif", preload=True)
+epochs = mne.read_epochs(DIR3 / "epochs_epo.fif", preload=True)
+chs = epochs.ch_names
+sfreq = float(raw.info["sfreq"])
+ep_data = epochs.get_data(copy=True) * 1e6          # (n_ep, n_ch, n_times) µV
+times = epochs.times
+print(f"[读取] Epoch {len(epochs)}个 × {len(chs)}通道 × {ep_data.shape[2]}点")
+
+# ========================= 2. 跨段平均波形（ERP） =========================
+erp = ep_data.mean(axis=0)                          # (n_ch, n_times) µV
+erp_sd = ep_data.std(axis=0, ddof=1)                # 跨Epoch标准差
+erp_df = pd.DataFrame(erp.T.round(4), columns=chs)
+erp_df.insert(0, "时间(s)", times.round(4))
+erp_df.to_csv(OUT_DIR / "跨段平均波形ERP.csv", index=False, encoding="utf-8-sig")
+
+# 峰值检测（平均波形内）
+peak_rows = []
+for j, ch in enumerate(chs):
+    w = erp[j]
+    ip, ineg = int(w.argmax()), int(w.argmin())
+    peak_rows.append({
+        "通道": ch,
+        "正峰幅值(µV)": round(w[ip], 3), "正峰潜伏期(s)": round(times[ip], 4),
+        "负峰幅值(µV)": round(w[ineg], 3), "负峰潜伏期(s)": round(times[ineg], 4),
+        "峰峰值PTP(µV)": round(w[ip] - w[ineg], 3),
+    })
+pd.DataFrame(peak_rows).to_csv(OUT_DIR / "ERP峰值检测.csv", index=False, encoding="utf-8-sig")
+
+# ========================= 3. 逐通道时域特征（连续数据，剔除坏段） =========================
+# 仅使用未被BAD_*注释覆盖的时间样本（与阶段4口径一致）
+ann = raw.annotations
+bad_mask = np.zeros(raw.n_times, dtype=bool)
+# 按注释逐条覆盖坏样本
+for k in range(len(ann.onset)):
+    if str(ann.description[k]).startswith("BAD_"):
+        i0 = int(round((ann.onset[k] - raw.first_time) * sfreq))
+        i1 = min(raw.n_times, i0 + int(round(ann.duration[k] * sfreq)))
+        bad_mask[max(0, i0):i1] = True
+d_cont = raw.get_data(picks="eeg")[:, ~bad_mask] * 1e6      # (n_ch, n_good) µV
+
+
+def hjorth(x):
+    dx = np.diff(x)
+    ddx = np.diff(dx)
+    act = np.var(x)
+    mob = np.sqrt(np.var(dx) / max(np.var(x), 1e-12))
+    com = np.sqrt(np.var(ddx) / max(np.var(dx), 1e-12)) / max(mob, 1e-12)
+    return act, mob, com
+
+
+feat_rows = []
+for j, ch in enumerate(chs):
+    x = d_cont[j]
+    act, mob, com = hjorth(x)
+    zc = int(np.sum(np.diff(np.sign(x)) != 0))
+    feat_rows.append({
+        "通道": ch,
+        "均值(µV)": round(x.mean(), 4), "标准差(µV)": round(x.std(ddof=1), 3),
+        "RMS(µV)": round(np.sqrt((x ** 2).mean()), 3), "峰峰值PTP(µV)": round(np.ptp(x), 3),
+        "偏度": round(st.skew(x), 3), "峰度": round(st.kurtosis(x), 3),
+        "过零率(次/s)": round(zc / (len(x) / sfreq), 2),
+        "Hjorth活动性": round(act, 3), "Hjorth移动性": round(mob, 4),
+        "Hjorth复杂度": round(com, 4),
+    })
+feat_df = pd.DataFrame(feat_rows)
+feat_df.to_csv(OUT_DIR / "时域特征_每通道.csv", index=False, encoding="utf-8-sig")
+print(f"[时域] 连续数据有效样本 {d_cont.shape[1]}点(剔除坏段后)")
+
+# ========================= 4. 逐Epoch逐通道幅值 =========================
+ep_rows = []
+for i in range(len(epochs)):
+    for j, ch in enumerate(chs):
+        ep_rows.append({
+            "Epoch编号": i + 1, "时窗(s)": f"{epochs.events[i,0]/sfreq - raw.first_time:.0f}起",
+            "通道": ch,
+            "RMS(µV)": round(np.sqrt((ep_data[i, j] ** 2).mean()), 3),
+            "PTP(µV)": round(np.ptp(ep_data[i, j]), 3),
+        })
+pd.DataFrame(ep_rows).to_csv(OUT_DIR / "逐Epoch通道幅值.csv", index=False, encoding="utf-8-sig")
+
+# ========================= 5. 结果图 =========================
+fig, axes = plt.subplots(2, 2, figsize=(13, 9))
+ax = axes[0, 0]
+sel = [c for c in ["Fz", "Cz", "Pz", "Oz", "Fp2", "T7"] if c in chs]
+colors = plt.cm.tab10(np.linspace(0, 1, len(sel)))
+for c, col in zip(sel, colors):
+    j = chs.index(c)
+    ax.plot(times, erp[j], color=col, lw=1.1, label=c)
+    ax.fill_between(times, erp[j] - erp_sd[j], erp[j] + erp_sd[j], color=col, alpha=0.12)
+ax.set_title("跨段平均波形（±1SD 跨Epoch阴影）"); ax.set_xlabel("时间(s)"); ax.set_ylabel("µV")
+ax.legend(fontsize=8, ncol=3); ax.grid(alpha=0.3)
+
+ax = axes[0, 1]
+gfp_ep = ep_data.std(axis=1) * np.sqrt(1)            # 每Epoch全通道标准差(时程)
+for i in range(len(epochs)):
+    ax.plot(times, gfp_ep[i], lw=0.9, label=f"Epoch{i+1}")
+ax.set_title("逐Epoch全局场功率GFP时程"); ax.set_xlabel("时间(s)"); ax.set_ylabel("GFP (µV)")
+ax.legend(fontsize=8); ax.grid(alpha=0.3)
+
+ax = axes[1, 0]
+srt = feat_df.sort_values("RMS(µV)", ascending=False)
+ax.bar(srt["通道"], srt["RMS(µV)"], color="#457b9d")
+ax.set_title("各通道RMS排名（连续有效数据）"); ax.set_ylabel("RMS (µV)")
+ax.tick_params(axis="x", rotation=60, labelsize=8); ax.grid(alpha=0.3, axis="y")
+
+ax = axes[1, 1]
+ax.scatter(feat_df["Hjorth移动性"], feat_df["Hjorth复杂度"], s=46,
+           c=feat_df["RMS(µV)"], cmap="viridis")
+for _, r in feat_df.iterrows():
+    ax.annotate(r["通道"], (r["Hjorth移动性"], r["Hjorth复杂度"]), fontsize=7,
+                xytext=(3, 2), textcoords="offset points")
+ax.set_title("Hjorth参数散点（颜色=RMS）"); ax.set_xlabel("移动性 Mobility")
+ax.set_ylabel("复杂度 Complexity"); ax.grid(alpha=0.3)
+
+fig.suptitle("阶段5 时域分析结果（被试A1）", fontsize=13)
+fig.tight_layout()
+fig.savefig(OUT_DIR / "时域分析结果图.png", dpi=150)
+plt.close(fig)
+
+print(f"\n[完成] 阶段5时域分析结果已保存至: {OUT_DIR}")
 
