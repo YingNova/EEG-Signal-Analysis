@@ -1,1 +1,215 @@
+# -*- coding: utf-8 -*-
+"""
+阶段4：频域分析（功率谱密度PSD与经典频段功率）
+================================================================
+输入：cleaned_raw.fif（连续数据）、epochs_epo.fif（阶段3保留的Epoch）
+
+标准频域分析流程：
+  1) Welch法估计PSD：窗长2 s（n_fft=500点），50%重叠，频率分辨率0.5 Hz
+     —— 连续数据与逐Epoch两种口径
+  2) 经典频段划分（临床/认知研究通用标准）：
+     δ 1–4 Hz | θ 4–8 Hz | α 8–13 Hz | β 13–30 Hz | γ 30–45 Hz
+  3) 频段功率：
+     绝对功率 = 频段内PSD梯形积分（µV²）
+     相对功率 = 频段绝对功率 / 全频段(1–45Hz)总功率 × 100%
+  4) 峰值频率：α频段内PSD最大值对应频率（个体α节律标志）
+
+输出：
+  - PSD_每通道_连续数据.csv    各通道Welch功率谱（行=频率0.5–45Hz，列=通道，µV²/Hz）
+  - PSD_全脑均值.csv           全脑平均PSD及标准差
+  - 频段功率_每通道.csv        各通道×各频段 绝对/相对功率
+  - 频段功率_全脑.csv          全脑各频段 绝对/相对功率与α峰值频率
+  - 频段功率_逐Epoch.csv       各Epoch全脑频段功率（跨段稳定性）
+  - 频域分析结果图.png         全脑PSD/代表通道PSD/相对功率柱图/逐Epochα稳定性
+"""
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import matplotlib
+import matplotlib.ticker
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import mne
+
+mne.set_log_level("ERROR")
+
+# ========================= 路径与参数 =========================
+ROOT = Path("/home/z/my-project/share/agent-model/6addf269ee66b544b526a368")
+DIR2 = ROOT / "download" / "EEG处理结果_A1" / "02_伪迹去除"
+DIR3 = ROOT / "download" / "EEG处理结果_A1" / "03_Epoch提取"
+OUT_DIR = ROOT / "download" / "EEG处理结果_A1" / "04_频域分析"
+OUT_DIR.mkdir(parents=True, exist_ok=True)
+
+FMIN, FMAX = 0.5, 45.0
+N_FFT = 500                    # 2 s 窗
+BANDS = {"Delta(1-4Hz)": (1, 4), "Theta(4-8Hz)": (4, 8), "Alpha(8-13Hz)": (8, 13),
+         "Beta(13-30Hz)": (13, 30), "Gamma(30-45Hz)": (30, 45)}
+
+from matplotlib import font_manager
+for _p in Path("/usr/share/fonts").rglob("*.ttf"):
+    if any(k in _p.name for k in ("WenKai", "Sarasa", "Zen")):
+        try:
+            font_manager.fontManager.addfont(str(_p))
+        except Exception:
+            pass
+plt.rcParams["font.sans-serif"] = ["WenQuanYi Zen Hei", "LXGW WenKai", "Sarasa Mono SC", "DejaVu Sans"]
+plt.rcParams["axes.unicode_minus"] = False
+
+
+def band_power(psd, freqs, f1, f2):
+    """频段绝对功率（梯形积分, µV²）"""
+    m = (freqs >= f1) & (freqs <= f2)
+    return np.trapezoid(psd[..., m], freqs[m], axis=-1)
+
+
+# ========================= 1. 连续数据PSD（Welch，剔除坏段窗口） =========================
+raw = mne.io.read_raw_fif(DIR2 / "cleaned_raw.fif", preload=True)
+chs = raw.copy().pick("eeg").ch_names
+sfreq = float(raw.info["sfreq"])
+
+
+def _good_intervals(raw_obj, total_s):
+    """返回未被BAD_*坏段注释覆盖的连续时间区间列表[(起点,终点), ...]"""
+    covered = sorted((on, on + du) for on, du, de in
+                     zip(raw_obj.annotations.onset, raw_obj.annotations.duration,
+                         raw_obj.annotations.description)
+                     if str(de).startswith("BAD_"))
+    ivs, cur = [], 0.0
+    for on, off in covered:
+        if on > cur:
+            ivs.append((cur, on))
+        cur = max(cur, off)
+    if cur < total_s:
+        ivs.append((cur, total_s))
+    return ivs
+
+
+total_s = raw.n_times / sfreq
+good_ivs = _good_intervals(raw, total_s)
+print(f"[坏段] 好区间: {[f'{a:.1f}-{b:.1f}s' for a, b in good_ivs]}（跳过BAD_*注释窗口）")
+
+# 对每个好区间分别做Welch（n_fft固定500点保证频点一致；短段自适应n_per_seg），
+# 再按时长加权平均，等价于"reject_by_annotation=True"的稳健实现
+psd_list, w_list = [], []
+for a, b in good_ivs:
+    seg = raw.copy().crop(tmin=a, tmax=b).pick("eeg").get_data()
+    n = seg.shape[1]
+    nps = min(N_FFT, n)
+    psd_seg, freqs = mne.time_frequency.psd_array_welch(
+        seg, sfreq=sfreq, fmin=FMIN, fmax=FMAX,
+        n_fft=N_FFT, n_per_seg=nps, n_overlap=min(N_FFT // 2, nps - 1))
+    psd_list.append(psd_seg)
+    w_list.append(n / sfreq)
+psd_uv = np.average(psd_list, axis=0, weights=w_list) * 1e12   # V²/Hz → µV²/Hz
+print(f"[PSD] 连续数据Welch: {len(freqs)}个频点(分辨率{freqs[1]-freqs[0]:.2f}Hz), {len(chs)}通道")
+
+# 每通道PSD透视图
+psd_df = pd.DataFrame(psd_uv.T.round(6), columns=chs)
+psd_df.insert(0, "频率(Hz)", freqs.round(2))
+psd_df.to_csv(OUT_DIR / "PSD_每通道_连续数据.csv", index=False, encoding="utf-8-sig")
+
+# 全脑均值PSD
+g_mean = psd_uv.mean(0)
+g_std = psd_uv.std(0)
+glob_df = pd.DataFrame({"频率(Hz)": freqs.round(2),
+                        "全脑均值(µV²/Hz)": g_mean.round(6),
+                        "全脑标准差": g_std.round(6)})
+glob_df.to_csv(OUT_DIR / "PSD_全脑均值.csv", index=False, encoding="utf-8-sig")
+
+# ========================= 2. 频段功率（每通道/全脑） =========================
+total_pow = np.trapezoid(psd_uv, freqs, axis=-1)          # 全频段总功率
+rows_abs, rows_rel = [], []
+for ch_i, ch in enumerate(chs):
+    abs_row, rel_row = {"通道": ch}, {"通道": ch}
+    for bname, (f1, f2) in BANDS.items():
+        p = band_power(psd_uv[ch_i], freqs, f1, f2)
+        abs_row[bname] = round(p, 4)
+        rel_row[bname + "_相对(%)"] = round(p / total_pow[ch_i] * 100, 3)
+    rows_abs.append(abs_row)
+    rows_rel.append(rel_row)
+pd.DataFrame(rows_abs).to_csv(OUT_DIR / "频段功率_每通道_绝对.csv", index=False, encoding="utf-8-sig")
+pd.DataFrame(rows_rel).to_csv(OUT_DIR / "频段功率_每通道_相对.csv", index=False, encoding="utf-8-sig")
+
+# 全脑频段功率 + α峰值频率
+g_abs, g_rel, alpha_pk = {}, {}, {}
+g_total = g_mean.sum() * (freqs[1] - freqs[0])   # 全频段积分
+for bname, (f1, f2) in BANDS.items():
+    m = (freqs >= f1) & (freqs <= f2)
+    g_abs[bname] = np.trapezoid(g_mean[m], freqs[m])
+    g_rel[bname] = np.trapezoid(g_mean[m], freqs[m]) / np.trapezoid(g_mean, freqs) * 100
+m_alpha = (freqs >= 8) & (freqs <= 13)
+alpha_peak_freq = freqs[m_alpha][np.argmax(g_mean[m_alpha])]
+glob_band = pd.DataFrame({
+    "频段": list(BANDS.keys()),
+    "绝对功率(µV²)": [round(g_abs[b], 4) for b in BANDS],
+    "相对功率(%)": [round(g_rel[b], 3) for b in BANDS],
+})
+glob_band.loc[len(glob_band)] = ["Alpha峰值频率(Hz)", round(float(alpha_peak_freq), 2), ""]
+glob_band.to_csv(OUT_DIR / "频段功率_全脑.csv", index=False, encoding="utf-8-sig")
+print(f"[频段] 全脑相对功率: " + ", ".join(f"{b}={g_rel[b]:.1f}%" for b in BANDS))
+print(f"[峰值] α频段峰值频率 = {alpha_peak_freq:.2f} Hz")
+
+# ========================= 3. 逐Epoch频段功率（稳定性） =========================
+epochs = mne.read_epochs(DIR3 / "epochs_epo.fif", preload=True)
+psd_ep = epochs.compute_psd(method="welch", fmin=FMIN, fmax=FMAX, picks="eeg",
+                            n_fft=N_FFT, n_per_seg=N_FFT)
+fe = psd_ep.freqs
+psd_ep_uv = psd_ep.get_data() * 1e12              # (n_ep, n_ch, n_f)
+rows = []
+for i in range(psd_ep_uv.shape[0]):
+    tot = np.trapezoid(psd_ep_uv[i], fe, axis=-1).mean()   # 该Epoch全脑总功率
+    row = {"Epoch编号": i + 1, "时窗(s)": f"{epochs.events[i,0]/sfreq:.0f}–{epochs.events[i,0]/sfreq+2:.0f}"}
+    for bname, (f1, f2) in BANDS.items():
+        m = (fe >= f1) & (fe <= f2)
+        row[bname + "_绝对(µV²)"] = round(np.trapezoid(psd_ep_uv[i][:, m], fe[m], axis=-1).mean(), 4)
+        row[bname + "_相对(%)"] = round(np.trapezoid(psd_ep_uv[i][:, m], fe[m], axis=-1).mean() / tot * 100, 3)
+    rows.append(row)
+ep_band = pd.DataFrame(rows)
+ep_band.to_csv(OUT_DIR / "频段功率_逐Epoch.csv", index=False, encoding="utf-8-sig")
+
+# ========================= 4. 结果图 =========================
+fig, axes = plt.subplots(2, 2, figsize=(13, 9))
+ax = axes[0, 0]
+ax.plot(freqs, g_mean, "b-", lw=1.2, label="全脑均值")
+ax.fill_between(freqs, g_mean - g_std, g_mean + g_std, color="b", alpha=0.2, label="±1SD")
+colors = ["#8ecae6", "#219ebc", "#ffb703", "#fb8500", "#d62828"]
+for (bname, (f1, f2)), c in zip(BANDS.items(), colors):
+    ax.axvspan(f1, f2, color=c, alpha=0.08)
+    ax.text((f1 + f2) / 2, ax.get_ylim()[1] * 0.9, bname.split("(")[0], ha="center", fontsize=8, color="#333")
+ax.set_yscale("log"); ax.set_xlim(0, 45)
+_fmt = matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:g}")
+ax.yaxis.set_major_formatter(_fmt); ax.yaxis.set_minor_formatter(_fmt)
+ax.set_title("全脑平均功率谱（Welch, 2s窗, 50%重叠）")
+ax.set_xlabel("频率(Hz)"); ax.set_ylabel("PSD (µV²/Hz)"); ax.legend(fontsize=8); ax.grid(alpha=0.3, which="both")
+
+ax = axes[0, 1]
+for ch in [c for c in ["Oz", "Pz", "Cz", "Fz", "Fp2"] if c in chs]:
+    ax.plot(freqs, psd_uv[chs.index(ch)], lw=1.0, label=ch)
+ax.set_yscale("log"); ax.set_xlim(0, 45)
+_fmt = matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:g}")
+ax.yaxis.set_major_formatter(_fmt); ax.yaxis.set_minor_formatter(_fmt)
+ax.set_title("代表通道功率谱（枕/顶/中央/额/前额）")
+ax.set_xlabel("频率(Hz)"); ax.set_ylabel("PSD (µV²/Hz)"); ax.legend(fontsize=8); ax.grid(alpha=0.3, which="both")
+
+ax = axes[1, 0]
+bars = ax.bar(range(len(BANDS)), [g_rel[b] for b in BANDS], color=colors, alpha=0.85)
+ax.set_xticks(range(len(BANDS))); ax.set_xticklabels([b.split("(")[0] + "\n" + b.split("(")[1][:-1] for b in BANDS], fontsize=9)
+for r, b in zip(bars, BANDS):
+    ax.text(r.get_x() + r.get_width() / 2, r.get_height() + 0.5, f"{g_rel[b]:.1f}%", ha="center", fontsize=9)
+ax.set_title("全脑相对频段功率分布"); ax.set_ylabel("相对功率(%)"); ax.grid(alpha=0.3, axis="y")
+
+ax = axes[1, 1]
+x = np.arange(len(ep_band))
+ax.bar(x - 0.2, ep_band["Alpha(8-13Hz)_相对(%)"], 0.4, label="α 相对功率(%)", color="#ffb703")
+ax.bar(x + 0.2, ep_band["Beta(13-30Hz)_相对(%)"], 0.4, label="β 相对功率(%)", color="#fb8500")
+ax.set_xticks(x); ax.set_xticklabels([f"Epoch{i+1}\n{t}" for i, t in enumerate(ep_band["时窗(s)"])], fontsize=8)
+ax.set_title("逐Epoch频段功率稳定性（全脑均值）"); ax.set_ylabel("相对功率(%)")
+ax.legend(fontsize=8); ax.grid(alpha=0.3, axis="y")
+fig.suptitle("阶段4 频域分析结果（被试A1，去伪迹后数据）", fontsize=13)
+fig.tight_layout()
+fig.savefig(OUT_DIR / "频域分析结果图.png", dpi=150)
+plt.close(fig)
+
+print(f"\n[完成] 阶段4频域分析结果已保存至: {OUT_DIR}")
 
