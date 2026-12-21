@@ -1,1 +1,242 @@
+# -*- coding: utf-8 -*-
+"""
+阶段7：高级分析（功能连接、样本熵、1/f无周期指数）
+================================================================
+输入：cleaned_raw.fif（连续数据，含BAD_*坏段注释）、阶段4每通道PSD
+
+标准高级分析流程：
+  1) 功能连接（Functional Connectivity）——逐频段：
+     a) 相干性 COH（谱相干，Welch交叉谱）：反映通道间频域线性耦合强度
+     b) 相位锁定值 PLV（带通滤波+Hilbert变换相位）：
+        PLV=|mean(exp(i·Δφ))|，反映相位同步稳定性
+     c) 节点强度：每通道与其余20通道连接均值，定位连接枢纽
+  2) 样本熵 Sample Entropy（m=2, r=0.2×std，KD树加速）：
+     量化信号复杂度/规则性，熵越低信号越可预测
+  3) 1/f无周期指数（aperiodic exponent）：
+     对PSD在4–40Hz做双对数线性拟合，斜率即1/f指数，
+     反映皮层兴奋/抑制平衡（E/I）的电生理标志
+
+统计口径说明：剔除坏段后有效数据约6 s（0–5s + 7–8s），
+相干/PLV基于可用连续数据计算（COH用0–5s窗，nperseg=250；PLV用全部好区间）。
+短数据连接估计的方差与偏置较大，结果作流程演示与方法学参考。
+
+输出：
+  - 功能连接_长表.csv           频段×通道对 的COH与PLV（210对×5频段）
+  - 连接节点强度.csv            各通道逐频段节点强度（COH/PLV均值）与排名
+  - 样本熵_每通道.csv           各通道样本熵与排名
+  - 1_f指数_每通道.csv          各通道1/f斜率、截距、拟合优度R²
+  - 功能连接矩阵.png            5频段21×21相干矩阵热图 + α频段最强连接对
+  - 熵与1f指数.png              样本熵/1/f指数通道排名条形图
+"""
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from scipy.spatial import cKDTree
+from scipy.stats import linregress
+from scipy.signal import hilbert
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import mne
+
+mne.set_log_level("ERROR")
+
+# ========================= 路径与参数 =========================
+ROOT = Path("/home/z/my-project/share/agent-model/6addf269ee66b544b526a368")
+DIR2 = ROOT / "download/EEG处理结果_A1/02_伪迹去除"
+DIR4 = ROOT / "download/EEG处理结果_A1/04_频域分析"
+OUT_DIR = ROOT / "download/EEG处理结果_A1/07_高级分析"
+OUT_DIR.mkdir(parents=True, exist_ok=True)
+
+BANDS = {"Delta": (1, 4), "Theta": (4, 8), "Alpha": (8, 13), "Beta": (13, 30), "Gamma": (30, 45)}
+
+for _p in Path("/usr/share/fonts").rglob("*.ttf"):
+    if any(k in _p.name for k in ("WenQuanYi", "LXGW", "Sarasa", "Noto")):
+        try:
+            matplotlib.font_manager.fontManager.addfont(str(_p))
+        except Exception:
+            pass
+plt.rcParams["font.sans-serif"] = ["WenQuanYi Zen Hei", "LXGW WenKai", "Sarasa Mono SC", "DejaVu Sans"]
+plt.rcParams["axes.unicode_minus"] = False
+
+# ========================= 1. 读取数据与好区间 =========================
+raw = mne.io.read_raw_fif(DIR2 / "cleaned_raw.fif", preload=True)
+sfreq = float(raw.info["sfreq"])
+chs = raw.copy().pick("eeg").ch_names
+n_ch = len(chs)
+
+
+def good_intervals(raw_obj, total_s):
+    covered = sorted((on, on + du) for on, du, de in
+                     zip(raw_obj.annotations.onset, raw_obj.annotations.duration,
+                         raw_obj.annotations.description)
+                     if str(de).startswith("BAD_"))
+    ivs, cur = [], 0.0
+    for on, off in covered:
+        if on > cur:
+            ivs.append((cur, on))
+        cur = max(cur, off)
+    if cur < total_s:
+        ivs.append((cur, total_s))
+    return ivs
+
+
+total_s = raw.n_times / sfreq
+ivs = good_intervals(raw, total_s)
+segs = []      # [(区间, 数据(n_ch, n))]
+for a, b in ivs:
+    seg = raw.copy().crop(tmin=a, tmax=b).pick("eeg").get_data() * 1e6   # µV
+    segs.append(((a, b), seg))
+    print(f"[好区间] {a:.1f}-{b:.1f}s（{seg.shape[1]}点）")
+
+pairs = [(i, j) for i in range(n_ch) for j in range(i + 1, n_ch)]
+
+# ========================= 2. 功能连接：COH + PLV =========================
+from scipy.signal import welch, coherence
+
+conn_rows = []
+coh_mats = {b: np.eye(n_ch) for b in BANDS}
+plv_mats = {b: np.eye(n_ch) for b in BANDS}
+
+for bname, (f1, f2) in BANDS.items():
+    # ---- 相干性：0-5s主好区间，nperseg=250（1Hz分辨率），段间平均 ----
+    seg_main = segs[0][1]
+    freqs, Pxx = welch(seg_main, fs=sfreq, nperseg=250, axis=1)
+    band_m = (freqs >= f1) & (freqs <= f2)
+    P = Pxx[:, band_m]                                    # (n_ch, n_band_bins)
+    coh_mat = np.eye(n_ch)
+    for i, j in pairs:
+        f, Cxy = coherence(seg_main[i], seg_main[j], fs=sfreq, nperseg=250)
+        coh_mat[i, j] = coh_mat[j, i] = Cxy[band_m].mean()
+    # ---- PLV：全部好区间带通+Hilbert相位（短段用IIR避免FIR长度超信号） ----
+    dphi_all = []
+    for (a, b), seg in segs:
+        bf = mne.filter.filter_data(
+            seg, sfreq, f1, f2, method="iir",
+            iir_params=dict(order=4, ftype="butter", output="sos"), verbose=False)
+        ph = np.angle(hilbert(bf, axis=1))
+        dphi_all.append(ph)
+    plv_mat = np.eye(n_ch)
+    for i, j in pairs:
+        plvs = [np.abs(np.exp(1j * (ph[i] - ph[j])).mean()) for ph in dphi_all]
+        plv_mat[i, j] = plv_mat[j, i] = float(np.mean(plvs))
+    coh_mats[bname], plv_mats[bname] = coh_mat, plv_mat
+    for i, j in pairs:
+        conn_rows.append({"频段": bname, "通道1": chs[i], "通道2": chs[j],
+                          "相干性COH": round(float(coh_mat[i, j]), 4),
+                          "相位锁定值PLV": round(float(plv_mat[i, j]), 4)})
+    print(f"[连接] {bname}: COH均值(非对角)={coh_mat[~np.eye(n_ch, dtype=bool)].mean():.3f} | "
+          f"PLV均值(非对角)={plv_mat[~np.eye(n_ch, dtype=bool)].mean():.3f}")
+
+conn_df = pd.DataFrame(conn_rows)
+conn_df.to_csv(OUT_DIR / "功能连接_长表.csv", index=False, encoding="utf-8-sig")
+
+# ---- 节点强度 ----
+node_rows = []
+for bname in BANDS:
+    for i, ch in enumerate(chs):
+        others = [j for j in range(n_ch) if j != i]
+        node_rows.append({"频段": bname, "通道": ch,
+                          "节点强度COH": round(float(coh_mats[bname][i, others].mean()), 4),
+                          "节点强度PLV": round(float(plv_mats[bname][i, others].mean()), 4)})
+node_df = pd.DataFrame(node_rows)
+for col in ["节点强度COH", "节点强度PLV"]:
+    node_df[f"{col}排名"] = node_df.groupby("频段")[col].rank(ascending=False, method="min").astype(int)
+node_df.to_csv(OUT_DIR / "连接节点强度.csv", index=False, encoding="utf-8-sig")
+
+# ========================= 3. 样本熵 =========================
+
+
+def sample_entropy(x, m=2, r=0.2):
+    """样本熵：-ln(A/B)。A/B分别为m+1/m维模板的互匹配数（KD树加速）"""
+    x = np.asarray(x, float)
+    N = len(x)
+    tol = r * x.std()
+    emb_m = np.array([x[k:k + m] for k in range(N - m + 1)])
+    emb_m1 = np.array([x[k:k + m + 1] for k in range(N - m)])
+    B = sum(len(t) - 1 for t in cKDTree(emb_m).query_ball_point(emb_m, tol, p=np.inf))
+    A = sum(len(t) - 1 for t in cKDTree(emb_m1).query_ball_point(emb_m1, tol, p=np.inf))
+    return -np.log(A / B)
+
+
+d_good = np.concatenate([s for _, s in segs], axis=1)     # (n_ch, ~1500) 拼接好区间
+se_rows = []
+for i, ch in enumerate(chs):
+    se = sample_entropy(d_good[i], m=2, r=0.2)
+    se_rows.append({"通道": ch, "样本熵": round(float(se), 4)})
+se_df = pd.DataFrame(se_rows)
+se_df["样本熵排名"] = se_df["样本熵"].rank(ascending=False, method="min").astype(int)
+se_df.to_csv(OUT_DIR / "样本熵_每通道.csv", index=False, encoding="utf-8-sig")
+
+# ========================= 4. 1/f无周期指数 =========================
+psd_df = pd.read_csv(DIR4 / "PSD_每通道_连续数据.csv")     # 频率+21通道列（好区间加权平均）
+freqs4 = psd_df["频率(Hz)"].values
+fit_m = (freqs4 >= 4) & (freqs4 <= 40)
+ap_rows = []
+for ch in chs:
+    psd_ch = psd_df[ch].values
+    lr = linregress(np.log10(freqs4[fit_m]), np.log10(psd_ch[fit_m]))
+    ap_rows.append({"通道": ch, "1f指数(斜率)": round(lr.slope, 4),
+                    "截距": round(lr.intercept, 4), "拟合R2": round(lr.rvalue ** 2, 4)})
+ap_df = pd.DataFrame(ap_rows)
+# 1/f指数可靠性：R²<0.6 说明谱形明显偏离双对数直线（如高频段存在峰），指数不可靠
+ap_df["可靠性备注"] = ap_df["拟合R2"].map(
+    lambda r: "可靠(R2≥0.6)" if r >= 0.6 else "不可靠(R2<0.6，谱形偏离直线)")
+ap_df.to_csv(OUT_DIR / "1_f指数_每通道.csv", index=False, encoding="utf-8-sig")
+
+# ========================= 5. 结果图 =========================
+fig, axes = plt.subplots(2, 5, figsize=(19, 8.6))
+for k, bname in enumerate(BANDS):
+    ax = axes[0, k]
+    im = ax.imshow(coh_mats[bname], cmap="hot_r", vmin=0, vmax=max(0.6, coh_mats[bname].max()))
+    ax.set_title(f"COH {bname}", fontsize=10)
+    if k == 0:
+        ax.set_yticks(range(0, n_ch, 4)); ax.set_yticklabels(chs[::4], fontsize=6)
+    else:
+        ax.set_yticks([])
+    ax.set_xticks(range(0, n_ch, 4)); ax.set_xticklabels(chs[::4], fontsize=6, rotation=90)
+    plt.colorbar(im, ax=ax, fraction=0.046)
+
+ax = axes[1, 0]
+top = conn_df[(conn_df["频段"] == "Alpha")].nlargest(8, "相干性COH")
+labels = [f"{r['通道1']}-{r['通道2']}" for _, r in top.iterrows()]
+ax.barh(labels[::-1], top["相干性COH"][::-1], color="#e76f51")
+ax.set_title("Alpha频段最强COH连接对 Top8", fontsize=10)
+ax.tick_params(labelsize=7); ax.grid(alpha=0.3, axis="x")
+
+ax = axes[1, 1]
+ax.imshow(plv_mats["Alpha"], cmap="viridis", vmin=0, vmax=1)
+ax.set_title("PLV Alpha", fontsize=10)
+ax.set_xticks(range(0, n_ch, 4)); ax.set_xticklabels(chs[::4], fontsize=6, rotation=90)
+ax.set_yticks(range(0, n_ch, 4)); ax.set_yticklabels(chs[::4], fontsize=6)
+
+ax = axes[1, 2]
+srt = se_df.sort_values("样本熵", ascending=False)
+ax.bar(srt["通道"], srt["样本熵"], color="#2a9d8f")
+ax.set_title("样本熵（m=2, r=0.2std）", fontsize=10)
+ax.tick_params(axis="x", rotation=90, labelsize=6); ax.grid(alpha=0.3, axis="y")
+
+ax = axes[1, 3]
+srt = ap_df.sort_values("1f指数(斜率)", ascending=False)
+ax.bar(srt["通道"], -srt["1f指数(斜率)"], color="#6d597a")
+ax.set_title("1/f无周期指数（正值越大谱越陡）", fontsize=10)
+ax.tick_params(axis="x", rotation=90, labelsize=6); ax.grid(alpha=0.3, axis="y")
+
+ax = axes[1, 4]
+ax.scatter(ap_df["1f指数(斜率)"], se_df.set_index("通道").loc[ap_df["通道"], "样本熵"],
+           c="#bc4749", s=40)
+for _, r in ap_df.iterrows():
+    ax.annotate(r["通道"], (r["1f指数(斜率)"],
+                se_df.set_index("通道").loc[r["通道"], "样本熵"]),
+                fontsize=6, xytext=(2, 2), textcoords="offset points")
+ax.set_xlabel("1/f指数"); ax.set_ylabel("样本熵")
+ax.set_title("复杂度 vs 谱斜率", fontsize=10); ax.grid(alpha=0.3)
+
+fig.suptitle("阶段7 高级分析：功能连接 / 样本熵 / 1-f指数（被试A1）", fontsize=13)
+fig.tight_layout()
+fig.savefig(OUT_DIR / "功能连接矩阵.png", dpi=150)
+plt.close(fig)
+
+print(f"[完成] 阶段7高级分析结果已保存至: {OUT_DIR}")
 
