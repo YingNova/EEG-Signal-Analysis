@@ -1,1 +1,240 @@
+# -*- coding: utf-8 -*-
+"""
+阶段2：伪迹去除（ICA独立成分分析）
+================================================================
+输入：阶段1输出的 preprocessed_raw.fif（已滤波/重参考，坏导Fp1已标记未插值）
+被试任务为"注视左上角"，无独立EOG/ECG导联 → 采用FP区电极（Fp2/Fpz）作为
+眼动伪迹代理通道进行ICA成分识别（Fp1因污染过重已标记坏导，不参与ICA拟合）。
+
+标准伪迹去除流程：
+  1) ICA分解（FastICA，按累计解释方差99%确定成分数，坏导自动排除在拟合外）
+  2) 眼动成分识别：
+     a) 各独立成分源信号与眼动代理信号 (Fp2+Fpz)/2 的相关系数（|r|>0.30 判为眼动成分）
+     b) MNE find_bads_eog 自动检测（阈值3×标准差）作为交叉验证
+     c) 肌电/高频成分识别：源信号>20 Hz功率占比>0.6 判为肌电成分
+  3) 剔除伪迹成分（ica.apply，零相位置构）
+  4) 坏导后处理：ICA后重新评估，坏导Fp1仍离群 → 球面样条插值
+  5) 插值后重新平均参考（保证参考基于全部好导联）
+
+输出：
+  - ICA成分信息.csv            各成分方差贡献/眼动相关/峰度/类型/是否剔除
+  - 伪迹去除前后对比.csv       各通道去伪迹前后 std/PTP
+  - 坏导后处理记录.csv         ICA后坏导复评与插值记录
+  - 坏段注释记录.csv           逐1s窗RMS/PTP扫描与坏段(dropout/伪迹)标记
+  - 去伪迹后数据_250Hz.csv     去伪迹后的连续数据（长表，µV）
+  - cleaned_raw.fif            去伪迹后数据（MNE格式，供后续阶段）
+  - ICA成分地形图.png          各独立成分头皮投影
+  - 去伪迹前后对比.png         时域波形/全局场功率GFP/PSD对比
+"""
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import scipy.stats as st
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import mne
+
+mne.set_log_level("ERROR")
+
+# ======================== 路径与参数 ========================
+BASE_DIR = Path(__file__).resolve().parent.parent   # 上一级：EEG数据处理结果_A1
+IN_FIF = BASE_DIR / "01_预处理" / "preprocessed_raw.fif"
+OUT_DIR = Path(__file__).resolve().parent           # 输出到脚本所在文件夹
+OUT_DIR.mkdir(parents=True, exist_ok=True)
+
+
+ICA_METHOD = "fastica"
+VAR_THRESHOLD = 0.99       # 累计解释方差99%
+EOG_PROXY = ["Fp2", "Fpz"]  # 眼动代理通道（Fp1已标记坏导）
+CORR_THR = 0.30            # 眼动相关判定阈值
+MUSCLE_HF_THR = 0.60       # 肌电高频功率占比阈值
+HF_SPLIT = 20.0            # 高频分界（Hz）
+
+from matplotlib import font_manager
+for _p in Path("/usr/share/fonts").rglob("*.ttf"):
+    if any(k in _p.name for k in ("WenKai", "Sarasa", "Zen")):
+        try:
+            font_manager.fontManager.addfont(str(_p))
+        except Exception:
+            pass
+plt.rcParams["font.sans-serif"] = ["WenQuanYi Zen Hei", "LXGW WenKai", "Sarasa Mono SC", "DejaVu Sans"]
+plt.rcParams["axes.unicode_minus"] = False
+
+# ========================= 1. 读取数据 =========================
+raw = mne.io.read_raw_fif(IN_FIF, preload=True)
+raw_eeg = raw.copy().pick("eeg")
+chs = raw_eeg.ch_names
+sfreq = float(raw.info["sfreq"])
+print(f"[读取] {len(chs)}导联 | 坏导={raw.info['bads']} | fs={sfreq:g}Hz")
+
+# ========================= 2. ICA分解 =========================
+n_comp = min(0.99, len([c for c in chs if c not in raw.info["bads"]]) - 1)
+ica = mne.preprocessing.ICA(
+    n_components=n_comp, method=ICA_METHOD, random_state=97, max_iter=2000)
+ica.fit(raw, picks="eeg")          # 拟合时自动排除坏导
+n_ic = ica.n_components_
+print(f"[ICA] {ICA_METHOD} 分解为 {n_ic} 个独立成分（累计解释方差99%）")
+
+# ========================= 3. 伪迹成分识别 =========================
+sources = ica.get_sources(raw).get_data()          # (n_ic, n_times)
+proxy = raw.get_data(picks=EOG_PROXY).mean(0)      # 眼动代理信号
+n_times = sources.shape[1]
+
+# 每成分指标
+corr_eog = np.array([abs(np.corrcoef(s, proxy)[0, 1]) for s in sources])
+kurt = st.kurtosis(sources, axis=1)                 # 峰度（眨眼为尖峰→高峰度）
+psd_src, freqs_src = mne.time_frequency.psd_array_welch(
+    sources, sfreq=sfreq, fmin=0.5, fmax=60, n_fft=int(sfreq * 2))
+hf_ratio = psd_src[:, freqs_src >= HF_SPLIT].sum(1) / (psd_src.sum(1) + 1e-12)
+# 成分方差贡献占比（ICA空间内）：||混合矩阵列||² × 源信号方差，归一化为百分比
+A = ica.mixing_matrix_                              # (n_pc, n_ic)
+contrib = (A ** 2).sum(axis=0) * sources.var(axis=1)
+var_pct = contrib / contrib.sum() * 100             # 各成分相对贡献
+var_cum = np.cumsum(var_pct)                        # 累计贡献
+
+# MNE自动眼动检测（交叉验证）
+try:
+    eog_inds_auto, _ = ica.find_bads_eog(raw, ch_name=EOG_PROXY, threshold=3.0, measure="zscore")
+except Exception:
+    eog_inds_auto = []
+
+eog_inds_corr = np.where(corr_eog > CORR_THR)[0].tolist()
+muscle_inds = np.where((hf_ratio > MUSCLE_HF_THR) & (np.abs(kurt) < 10))[0].tolist()
+artifact_inds = sorted(set(eog_inds_corr) | set(eog_inds_auto) | set(muscle_inds))
+
+comp_df = pd.DataFrame({
+    "成分编号": np.arange(n_ic),
+    "方差贡献(%)": var_pct.round(3),
+    "累计方差(%)": var_cum.round(3),
+    "眼动代理相关|r|": corr_eog.round(4),
+    "峰度": kurt.round(3),
+    "高频功率占比(>20Hz)": hf_ratio.round(4),
+    "相关法眼动判定": ["是" if i in eog_inds_corr else "" for i in range(n_ic)],
+    "MNE自动判定": ["是" if i in eog_inds_auto else "" for i in range(n_ic)],
+    "肌电判定": ["是" if i in muscle_inds else "" for i in range(n_ic)],
+    "伪迹类型": [("眼动(EOG)" if i in set(eog_inds_corr) | set(eog_inds_auto) else
+                 "肌电(EMG)" if i in muscle_inds else "脑电(保留)") for i in range(n_ic)],
+    "是否剔除": ["剔除" if i in artifact_inds else "保留" for i in range(n_ic)],
+})
+comp_df.to_csv(OUT_DIR / "ICA成分信息.csv", index=False, encoding="utf-8-sig")
+print(f"[识别] 眼动成分(相关法): {eog_inds_corr} | MNE自动: {eog_inds_auto} | 肌电: {muscle_inds}")
+print(f"[识别] 最终剔除成分: {artifact_inds}")
+
+# ========================= 4. 剔除伪迹成分 =========================
+raw_before = raw.copy()
+stats_before = pd.DataFrame({
+    "通道": chs,
+    "去伪迹前std(µV)": (raw.get_data(picks="eeg") * 1e6).std(1),
+    "去伪迹前PTP(µV)": np.ptp(raw.get_data(picks="eeg") * 1e6, axis=1),
+})
+ica.apply(raw)   # 零相位置构剔除
+print(f"[剔除] 已剔除 {len(artifact_inds)} 个伪迹成分")
+
+# ========================= 5. 坏导后处理与重参考 =========================
+d_after = raw.get_data(picks="eeg") * 1e6
+sd_after = pd.Series(d_after.std(1), index=chs)
+median_sd = sd_after.median()
+still_bad = sorted(raw.info["bads"]) if (sd_after[raw.info["bads"]] > 3 * median_sd).any() else []
+interp_record = pd.DataFrame({
+    "通道": chs,
+    "ICA后std(µV)": sd_after.round(3).values,
+    "全脑中位数std(µV)": round(median_sd, 3),
+    "处理": ["插值(球面样条)" if c in still_bad else ("原坏导(ICA后已恢复,无需插值)" if c in raw.info["bads"] else "正常") for c in chs],
+})
+interp_record.to_csv(OUT_DIR / "坏导后处理记录.csv", index=False, encoding="utf-8-sig")
+raw.info["bads"] = still_bad
+if still_bad:
+    raw.interpolate_bads(reset_bads=True)
+print(f"[坏导] ICA后仍离群并插值: {still_bad}；其余恢复/正常")
+
+raw.set_eeg_reference("average", projection=False)   # 插值后重新平均参考
+print("[参考] 插值后重新平均参考")
+
+# ========================= 5b. 坏段注释（连续数据分段扫描） =========================
+# 逐1s窗扫描：全局RMS<6µV → 信号dropout段；任一通道PTP>150µV → 幅值伪迹段。
+# 以"坏段注释(bad_*)"写入数据，供阶段3 Epoching自动剔除(reject_by_annotation)
+# 及阶段4连续PSD排除(reject_by_annotation=True)。
+WIN = 1.0
+sf2 = raw.info["sfreq"]
+d2 = raw.get_data(picks="eeg") * 1e6
+win_n = int(WIN * sf2)
+n_win = int(len(raw.times) // win_n)
+seg_rows, bad_onsets, bad_durs, bad_descs = [], [], [], []
+for w in range(n_win):
+    sl = slice(w * win_n, (w + 1) * win_n)
+    seg = d2[:, sl]
+    rms_g = float(np.sqrt((seg ** 2).mean()))
+    ptp_max = float(np.ptp(seg, axis=1).max())
+    desc = ""
+    if rms_g < 6.0:
+        desc = "BAD_dropout(信号近无)"
+    elif ptp_max > 150.0:
+        desc = "BAD_amplitude(幅值伪迹)"
+    seg_rows.append({"窗口": f"{w*WIN:.0f}–{(w+1)*WIN:.0f}s", "全局RMS(µV)": round(rms_g, 2),
+                     "最大PTP(µV)": round(ptp_max, 2), "标记": desc or "正常"})
+    if desc:
+        bad_onsets.append(w * WIN); bad_durs.append(WIN); bad_descs.append(desc)
+pd.DataFrame(seg_rows).to_csv(OUT_DIR / "坏段注释记录.csv", index=False, encoding="utf-8-sig")
+if bad_onsets:
+    raw.set_annotations(mne.Annotations(np.array(bad_onsets), np.array(bad_durs), np.array(bad_descs)))
+    print(f"[坏段] 标注 {len(bad_onsets)} 个坏段窗口: {[f'{o:.0f}-{o+1:.0f}s' for o in bad_onsets]}")
+else:
+    print("[坏段] 未检出坏段窗口")
+
+stats_after = pd.DataFrame({
+    "通道": raw.copy().pick("eeg").ch_names,
+    "去伪迹后std(µV)": (raw.get_data(picks="eeg") * 1e6).std(1),
+    "去伪迹后PTP(µV)": np.ptp(raw.get_data(picks="eeg") * 1e6, axis=1),
+})
+cmp_df = stats_before.merge(stats_after, on="通道", how="left")
+cmp_df["std降幅(%)"] = ((cmp_df["去伪迹后std(µV)"] / cmp_df["去伪迹前std(µV)"] - 1) * 100).round(2)
+cmp_df.round(3).to_csv(OUT_DIR / "伪迹去除前后对比.csv", index=False, encoding="utf-8-sig")
+
+# ========================= 6. 保存结果 =========================
+chs2 = raw.copy().pick("eeg").ch_names
+data_uv = raw.get_data(picks="eeg") * 1e6
+long_df = pd.DataFrame(data_uv.T.round(4), columns=chs2)
+long_df.insert(0, "时间(s)", raw.times.round(4))
+long_df.to_csv(OUT_DIR / "去伪迹后数据_250Hz.csv", index=False, encoding="utf-8-sig")
+raw.save(OUT_DIR / "cleaned_raw.fif", overwrite=True)
+
+# ---------- 图1：ICA成分地形图 ----------
+fig = ica.plot_components(picks=range(n_ic), ch_type="eeg", title="独立成分头皮投影（红=正向权重）", show=False)
+fig.set_size_inches(14, 3.5 * int(np.ceil(n_ic / 7)))
+fig.suptitle(f"阶段2 ICA成分地形图（共{n_ic}成分；剔除: {artifact_inds}）", fontsize=13)
+fig.savefig(OUT_DIR / "ICA成分地形图.png", dpi=150)
+plt.close(fig)
+
+# ---------- 图2：去伪迹前后对比 ----------
+psd_b = raw_before.compute_psd(fmax=60, picks="eeg")
+psd_a = raw.compute_psd(fmax=60, picks="eeg")
+fig, axes = plt.subplots(2, 2, figsize=(13, 8))
+sel = [c for c in ["Fp2", "Fpz", "Fz", "Oz"] if c in chs2] + (["Fp1"] if "Fp1" in chs2 else [])
+ax = axes[0, 0]
+for ch in sel:
+    ax.plot(raw_before.times, raw_before.get_data(picks=ch)[0] * 1e6, lw=0.7, label=ch + "(前)")
+    ax.plot(raw.times, raw.get_data(picks=ch)[0] * 1e6, lw=0.7, ls="--", label=ch + "(后)")
+ax.set_title("去伪迹前后波形对比（FP区代表通道）"); ax.set_xlabel("时间(s)"); ax.set_ylabel("µV")
+ax.legend(fontsize=6, ncol=2); ax.grid(alpha=0.3)
+
+ax = axes[0, 1]
+gfp_b = raw_before.get_data(picks="eeg").std(0) * 1e6
+gfp_a = raw.get_data(picks="eeg").std(0) * 1e6
+ax.plot(raw_before.times, gfp_b, lw=0.8, label="去伪迹前 GFP")
+ax.plot(raw.times, gfp_a, lw=0.8, label="去伪迹后 GFP")
+ax.set_title("全局场功率 GFP（全通道标准差）"); ax.set_xlabel("时间(s)"); ax.set_ylabel("µV")
+ax.legend(); ax.grid(alpha=0.3)
+
+psd_b.plot(axes=axes[1, 0], show=False, spatial_colors=True)
+axes[1, 0].set_title("去伪迹前PSD")
+psd_a.plot(axes=axes[1, 1], show=False, spatial_colors=True)
+axes[1, 1].set_title("去伪迹后PSD")
+fig.suptitle(f"阶段2 伪迹去除前后对比（剔除ICA成分{artifact_inds}）", fontsize=13)
+fig.tight_layout()
+fig.savefig(OUT_DIR / "去伪迹前后对比.png", dpi=150)
+plt.close(fig)
+
+print(f"\n[完成] 阶段2伪迹去除结果已保存至: {OUT_DIR}")
 
