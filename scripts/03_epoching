@@ -1,1 +1,181 @@
+# -*- coding: utf-8 -*-
+"""
+阶段3：Epoch（分段）提取
+================================================================
+输入：阶段2输出的 cleaned_raw.fif（去伪迹后连续数据，21导联，10 s，250 Hz）
+
+标准Epoch提取流程：
+  1) 事件构建：若EDF含有效事件注释则按注释分段；本数据无事件注释
+     （为连续注视任务），故采用固定长度分段（fixed-length epoching）
+  2) 分段参数：段长2 s（500采样点），无重叠 → 共5个Epoch
+  3) 基线校正：以每段起始0–200 ms为基线（减去基线均值）
+  4) 剔伪迹分段：任一通道峰峰值PTP>150 µV 判为坏段剔除
+     （若保留段不足3段，自动放宽至250 µV并记录）
+  5) 保留段的连续数据同时保存为MNE Epochs格式(.fif)
+
+输出：
+  - Epoch提取参数.csv          分段参数与保留情况
+  - Epoch统计.csv              各Epoch时窗/样本数/PTP/RMS/保留标记
+  - Epoch数据.csv              全部保留Epoch的完整数据（长表：Epoch×时间×通道，µV）
+  - epochs_epo.fif             MNE Epochs格式（供后续阶段使用）
+  - Epoch叠堆波形.png          各Epoch波形叠堆与全局幅值
+"""
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import mne
+
+mne.set_log_level("ERROR")
+
+# ========================= 路径与参数 =========================
+ROOT = Path("/home/z/my-project/share/agent-model/6addf269ee66b544b526a368")
+IN_FIF = ROOT / "download" / "EEG处理结果_A1" / "02_伪迹去除" / "cleaned_raw.fif"
+OUT_DIR = ROOT / "download" / "EEG处理结果_A1" / "03_Epoch提取"
+OUT_DIR.mkdir(parents=True, exist_ok=True)
+
+EPOCH_LEN = 2.0            # 段长（s）
+REJECT_PTP = 150e-6        # 剔段阈值：任一通道 PTP > 150 µV（V）
+BASELINE = (0.0, 0.2)      # 基线窗（s）
+
+from matplotlib import font_manager
+for _p in Path("/usr/share/fonts").rglob("*.ttf"):
+    if any(k in _p.name for k in ("WenKai", "Sarasa", "Zen")):
+        try:
+            font_manager.fontManager.addfont(str(_p))
+        except Exception:
+            pass
+plt.rcParams["font.sans-serif"] = ["WenQuanYi Zen Hei", "LXGW WenKai", "Sarasa Mono SC", "DejaVu Sans"]
+plt.rcParams["axes.unicode_minus"] = False
+
+# ========================= 1. 读取数据 =========================
+raw = mne.io.read_raw_fif(IN_FIF, preload=True)
+sfreq = float(raw.info["sfreq"])
+chs = raw.copy().pick("eeg").ch_names
+print(f"[读取] {len(chs)}导联 | fs={sfreq:g}Hz | 时长={raw.n_times/sfreq:.1f}s")
+
+# ========================= 2. 事件构建 =========================
+ann = raw.annotations
+param_rows = []
+# 仅将"非BAD_*"的注释视为任务事件；BAD_*为阶段2标注的坏段，用于自动剔除
+good_descs = [str(d) for d in ann.description if not str(d).startswith("BAD_")]
+if len(good_descs) > 0:
+    events, event_id = mne.events_from_annotations(raw, regexp="^(?!BAD_)")
+    event_mode = f"EDF注释事件: {sorted(set(good_descs))}"
+else:
+    events = mne.make_fixed_length_events(raw, id=1, duration=EPOCH_LEN, first_samp=False)
+    # 注意：event_id键名使用ASCII，避免中文名在.fif存储中的编码兼容问题
+    event_id = {"fixation_epoch": 1}
+    event_mode = f"固定长度分段（{EPOCH_LEN:g}s，无重叠）"
+print(f"[事件] {event_mode} | 事件数={len(events)}")
+param_rows.append({"参数": "事件构建", "取值": event_mode})
+param_rows.append({"参数": "坏段剔除", "取值": "reject_by_annotation='omit'：与BAD_*坏段注释重叠的Epoch自动剔除"})
+
+# ========================= 3. 提取Epoch（含基线校正与剔段） =========================
+tmax = EPOCH_LEN - 1.0 / sfreq   # 每段恰好500采样点
+
+
+def make_epochs(reject_thr):
+    return mne.Epochs(raw, events, event_id=event_id, tmin=0.0, tmax=tmax,
+                      baseline=BASELINE, picks="eeg", preload=True,
+                      reject={"eeg": reject_thr} if reject_thr else None, proj=False,
+                      reject_by_annotation="omit")
+
+
+epochs = make_epochs(REJECT_PTP)
+reject_used = REJECT_PTP
+# 仅当被剔除段是"阈值剔除"导致保留不足时才放宽；IGNORED(坏段注释)不触发放宽
+if len(epochs) < 3 and not any(set(dl) == {"IGNORED"} for dl in epochs.drop_log):
+    reject_used = 250e-6
+    epochs = make_epochs(reject_used)
+    param_rows.append({"参数": "剔段阈值放宽", "取值": "150µV保留<3段 → 放宽至250µV"})
+param_rows.append({"参数": "段长(s)", "取值": f"{EPOCH_LEN:g}（{int(EPOCH_LEN*sfreq)}采样点）"})
+param_rows.append({"参数": "重叠", "取值": "无"})
+param_rows.append({"参数": "基线校正", "取值": f"基线窗 {BASELINE[0]:g}–{BASELINE[1]:g} s（减基线均值）"})
+param_rows.append({"参数": "剔段阈值", "取值": f"任一通道PTP>{reject_used*1e6:g}µV 剔除"})
+param_rows.append({"参数": "事件总数", "取值": str(len(events))})
+param_rows.append({"参数": "保留Epoch数", "取值": f"{len(epochs)}/{len(events)}"})
+print(f"[分段] 保留 {len(epochs)}/{len(events)} 个Epoch（阈值{reject_used*1e6:g}µV）")
+
+# ========================= 4. Epoch统计 =========================
+# 注意：epochs.get_data() 仅含"保留"段；drop_log 按原始事件索引。
+# 为使被剔除段也有幅值统计，另建一份不做剔段的Epochs副本。
+epochs_all = mne.Epochs(raw, events, event_id=event_id, tmin=0.0, tmax=tmax,
+                        baseline=BASELINE, picks="eeg", preload=True,
+                        reject=None, proj=False, reject_by_annotation=None)
+all_data = epochs_all.get_data(copy=True) * 1e6      # (n_events, n_ch, n_times) µV
+ep_data = epochs.get_data(copy=True) * 1e6           # (n_kept, n_ch, n_times) µV
+
+drop_log = epochs.drop_log
+kept_ev_idx = set(np.atleast_1d(epochs.selection).tolist())   # 保留事件的原始索引
+# 判定剔除原因：与BAD_*坏段注释重叠 → 坏段剔除；否则为阈值剔除
+bad_ivs = [(on - raw.first_time, on - raw.first_time + du)
+           for on, du, de in zip(raw.annotations.onset, raw.annotations.duration,
+                                 raw.annotations.description)
+           if str(de).startswith("BAD_")]
+n_ann_omitted = 0
+rows = []
+for ev_i in range(len(drop_log)):
+    onset = events[ev_i, 0] / sfreq - raw.first_time
+    d = all_data[ev_i]                               # 用未剔段副本统一计算统计
+    kept = ev_i in kept_ev_idx
+    if kept:
+        keep_desc = "保留"
+    else:
+        overlaps_bad = any(onset < b and (onset + EPOCH_LEN) > a for a, b in bad_ivs)
+        if overlaps_bad:
+            keep_desc = "剔除(坏段注释: 与BAD_*段重叠)"
+            n_ann_omitted += 1
+        else:
+            keep_desc = f"剔除(超阈通道: {', '.join(drop_log[ev_i])})"
+    rows.append({
+        "Epoch编号": ev_i + 1,
+        "起始时间(s)": round(onset, 3),
+        "时窗(s)": f"{onset:.1f}–{onset+EPOCH_LEN:.1f}",
+        "样本数": d.shape[1],
+        "全段最大PTP(µV)": round(np.ptp(d, axis=1).max(), 3),
+        "PTP最大通道": chs[int(np.ptp(d, axis=1).argmax())],
+        "全段RMS(µV)": round(np.sqrt((d ** 2).mean()), 3),
+        "是否保留": keep_desc,
+    })
+ep_stats = pd.DataFrame(rows)
+ep_stats.to_csv(OUT_DIR / "Epoch统计.csv", index=False, encoding="utf-8-sig")
+print(ep_stats.to_string(index=False))
+
+# ========================= 5. 保存结果 =========================
+# 长表CSV：Epoch × 时间 × 通道
+times = epochs.times
+long_df = pd.DataFrame({
+    "Epoch编号": np.repeat(np.arange(1, len(epochs) + 1), len(times)),
+    "时间(s)": np.tile(times.round(4), len(epochs)),
+})
+for j, ch in enumerate(chs):
+    long_df[ch] = ep_data[:, j, :].reshape(-1).round(4)   # 行主序: Epoch1全部时间点→Epoch2…
+long_df.to_csv(OUT_DIR / "Epoch数据.csv", index=False, encoding="utf-8-sig")
+
+epochs.save(OUT_DIR / "epochs_epo.fif", overwrite=True)
+pd.DataFrame(param_rows).to_csv(OUT_DIR / "Epoch提取参数.csv", index=False, encoding="utf-8-sig")
+
+# ---------- 图：Epoch叠堆 ----------
+fig, axes = plt.subplots(2, 2, figsize=(13, 8))
+plot_chs = [c for c in ["Fz", "Cz", "Pz", "Oz"] if c in chs]
+for k, ch in enumerate(plot_chs):
+    ax = axes[k // 2, k % 2]
+    j = chs.index(ch)
+    for i in range(len(epochs)):
+        ax.plot(times, ep_data[i, j] + i * 40, lw=0.7,
+                label=f"Epoch {i+1}" + ("(×)" if epochs.drop_log[i] != () else ""))
+    ax.axvspan(BASELINE[0], BASELINE[1], color="orange", alpha=0.15, label="基线窗")
+    ax.set_title(f"{ch} — 各Epoch叠堆（纵向偏移40µV/段）")
+    ax.set_xlabel("时间(s)"); ax.set_ylabel("µV + 偏移")
+    ax.legend(fontsize=7, ncol=2); ax.grid(alpha=0.3)
+fig.suptitle(f"阶段3 Epoch提取：{len(epochs)}/{len(events)}段保留（段长2s，基线0–0.2s）", fontsize=13)
+fig.tight_layout()
+fig.savefig(OUT_DIR / "Epoch叠堆波形.png", dpi=150)
+plt.close(fig)
+
+print(f"\n[完成] 阶段3 Epoch提取结果已保存至: {OUT_DIR}")
 
